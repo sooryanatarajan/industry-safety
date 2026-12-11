@@ -1,0 +1,47 @@
+{
+  "best": {
+    "mae": 0.6314018964767456,
+    "tier_acc": 0.7808219178082192,
+    "balanced_tier_acc": 0.7510215182463051,
+    "tier_recall": {
+      "Low": 0.9652448657187994,
+      "Medium": 0.6176675977653632,
+      "High": 0.6701520912547528
+    },
+    "next_pose_error": 0.010760396718978882,
+    "copy_last_frame_error": 0.008990315720438957,
+    "torque_mae_nm": 5.737882614135742,
+    "epoch": 27
+  },
+  "final": {
+    "mae": 0.6437756419181824,
+    "tier_acc": 0.7763027820929247,
+    "balanced_tier_acc": 0.7463624207058265,
+    "tier_recall": {
+      "Low": 0.9690363349131121,
+      "Medium": 0.6037011173184358,
+      "High": 0.6663498098859315
+    },
+    "next_pose_error": 0.010757873766124249,
+    "copy_last_frame_error": 0.008990315720438957,
+    "torque_mae_nm": 5.86845064163208
+  },
+  "constant_baseline": {
+    "mae": 1.7656515836715698,
+    "tier_acc": 0.4469707668408417
+  },
+  "train_windows": 13717,
+  "val_windows": 7081,
+  "train_tiers": {
+    "Low": 7504,
+    "Medium": 5228,
+    "High": 985,
+    "Very High": 0
+  },
+  "val_tiers": {
+    "Low": 3165,
+    "Medium": 2864,
+    "High": 1052,
+    "Very High": 0
+  }
+}

@@ -1,0 +1,7 @@
+[server]
+# Edge privacy: the dashboard is only reachable from this machine.
+address = "localhost"
+headless = true
+
+[browser]
+gatherUsageStats = false

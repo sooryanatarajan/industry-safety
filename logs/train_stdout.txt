@@ -1,0 +1,80 @@
+device=cuda  train=13717 {'Low': 7504, 'Medium': 5228, 'High': 985, 'Very High': 0}
+val=7081 {'Low': 3165, 'Medium': 2864, 'High': 1052, 'Very High': 0}
+constant baseline: MAE 1.766  tier acc 0.447
+epoch   1  loss   1.113  val MAE 0.801  tier acc 0.658  bal 0.513  pose 0.0105  torque 10.9Nm  (23s)
+epoch   2  loss   0.522  val MAE 0.841  tier acc 0.723  bal 0.682  pose 0.0110  torque 9.4Nm  (18s)
+epoch   3  loss   0.484  val MAE 0.869  tier acc 0.702  bal 0.664  pose 0.0112  torque 8.3Nm  (18s)
+epoch   4  loss   0.481  val MAE 0.780  tier acc 0.708  bal 0.668  pose 0.0111  torque 6.9Nm  (18s)
+epoch   5  loss   0.413  val MAE 0.731  tier acc 0.740  bal 0.744  pose 0.0109  torque 6.1Nm  (18s)
+epoch   6  loss   0.385  val MAE 0.789  tier acc 0.711  bal 0.703  pose 0.0106  torque 7.0Nm  (18s)
+epoch   7  loss   0.374  val MAE 0.741  tier acc 0.747  bal 0.679  pose 0.0109  torque 8.5Nm  (19s)
+epoch   8  loss   0.353  val MAE 0.748  tier acc 0.731  bal 0.652  pose 0.0110  torque 8.3Nm  (20s)
+epoch   9  loss   0.340  val MAE 0.775  tier acc 0.747  bal 0.722  pose 0.0109  torque 7.4Nm  (19s)
+epoch  10  loss   0.330  val MAE 0.786  tier acc 0.754  bal 0.721  pose 0.0112  torque 8.1Nm  (19s)
+epoch  11  loss   0.306  val MAE 0.709  tier acc 0.752  bal 0.731  pose 0.0107  torque 7.1Nm  (18s)
+epoch  12  loss   0.298  val MAE 0.655  tier acc 0.779  bal 0.780  pose 0.0106  torque 7.5Nm  (19s)
+epoch  13  loss   0.290  val MAE 0.756  tier acc 0.745  bal 0.693  pose 0.0107  torque 7.1Nm  (19s)
+epoch  14  loss   0.281  val MAE 0.723  tier acc 0.745  bal 0.726  pose 0.0107  torque 7.1Nm  (19s)
+epoch  15  loss   0.268  val MAE 0.688  tier acc 0.783  bal 0.763  pose 0.0108  torque 7.1Nm  (19s)
+epoch  16  loss   0.258  val MAE 0.635  tier acc 0.795  bal 0.762  pose 0.0109  torque 5.8Nm  (19s)
+epoch  17  loss   0.253  val MAE 0.652  tier acc 0.788  bal 0.759  pose 0.0108  torque 6.1Nm  (19s)
+epoch  18  loss   0.251  val MAE 0.662  tier acc 0.786  bal 0.756  pose 0.0108  torque 6.8Nm  (19s)
+epoch  19  loss   0.243  val MAE 0.707  tier acc 0.748  bal 0.729  pose 0.0107  torque 6.9Nm  (19s)
+epoch  20  loss   0.226  val MAE 0.692  tier acc 0.751  bal 0.722  pose 0.0109  torque 6.2Nm  (19s)
+epoch  21  loss   0.219  val MAE 0.696  tier acc 0.756  bal 0.719  pose 0.0109  torque 6.4Nm  (18s)
+epoch  22  loss   0.221  val MAE 0.663  tier acc 0.773  bal 0.745  pose 0.0109  torque 6.0Nm  (18s)
+epoch  23  loss   0.209  val MAE 0.653  tier acc 0.781  bal 0.756  pose 0.0108  torque 7.0Nm  (19s)
+epoch  24  loss   0.202  val MAE 0.649  tier acc 0.780  bal 0.748  pose 0.0108  torque 6.5Nm  (21s)
+epoch  25  loss   0.201  val MAE 0.634  tier acc 0.776  bal 0.747  pose 0.0107  torque 5.9Nm  (20s)
+epoch  26  loss   0.193  val MAE 0.644  tier acc 0.781  bal 0.750  pose 0.0108  torque 6.0Nm  (21s)
+epoch  27  loss   0.189  val MAE 0.631  tier acc 0.781  bal 0.751  pose 0.0108  torque 5.7Nm  (20s)
+epoch  28  loss   0.185  val MAE 0.646  tier acc 0.776  bal 0.747  pose 0.0108  torque 6.0Nm  (18s)
+epoch  29  loss   0.181  val MAE 0.643  tier acc 0.780  bal 0.751  pose 0.0108  torque 5.8Nm  (20s)
+epoch  30  loss   0.183  val MAE 0.644  tier acc 0.776  bal 0.746  pose 0.0108  torque 5.9Nm  (20s)
+{
+  "best": {
+    "mae": 0.6314018964767456,
+    "tier_acc": 0.7808219178082192,
+    "balanced_tier_acc": 0.7510215182463051,
+    "tier_recall": {
+      "Low": 0.9652448657187994,
+      "Medium": 0.6176675977653632,
+      "High": 0.6701520912547528
+    },
+    "next_pose_error": 0.010760396718978882,
+    "copy_last_frame_error": 0.008990315720438957,
+    "torque_mae_nm": 5.737882614135742,
+    "epoch": 27
+  },
+  "final": {
+    "mae": 0.6437756419181824,
+    "tier_acc": 0.7763027820929247,
+    "balanced_tier_acc": 0.7463624207058265,
+    "tier_recall": {
+      "Low": 0.9690363349131121,
+      "Medium": 0.6037011173184358,
+      "High": 0.6663498098859315
+    },
+    "next_pose_error": 0.010757873766124249,
+    "copy_last_frame_error": 0.008990315720438957,
+    "torque_mae_nm": 5.86845064163208
+  },
+  "constant_baseline": {
+    "mae": 1.7656515836715698,
+    "tier_acc": 0.4469707668408417
+  },
+  "train_windows": 13717,
+  "val_windows": 7081,
+  "train_tiers": {
+    "Low": 7504,
+    "Medium": 5228,
+    "High": 985,
+    "Very High": 0
+  },
+  "val_tiers": {
+    "Low": 3165,
+    "Medium": 2864,
+    "High": 1052,
+    "Very High": 0
+  }
+}

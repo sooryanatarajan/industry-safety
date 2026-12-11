@@ -1,0 +1,5 @@
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+I0000 00:00:1796989704.079643    1712 port.cc:153] oneDNN custom operations are on. You may see slightly different numerical results due to floating-point round-off errors from different computation orders. To turn them off, set the environment variable `TF_ENABLE_ONEDNN_OPTS=0`.
+A Warehouse Pick & Sort {'unrotated': 691.2, 'greedy': 400.0, 'masked_ppo': 400.0, 'ppo_reduction_vs_unrotated_pct': 42.1, 'ppo_reduction_vs_greedy_pct': 0.0}
+B Auto-Component Line {'unrotated': 691.2, 'greedy': 392.0, 'masked_ppo': 384.0, 'ppo_reduction_vs_unrotated_pct': 44.4, 'ppo_reduction_vs_greedy_pct': 2.0}
+C Garment Sewing & Bangle Workshop {'unrotated': 691.2, 'greedy': 405.3, 'masked_ppo': 400.0, 'ppo_reduction_vs_unrotated_pct': 42.1, 'ppo_reduction_vs_greedy_pct': 1.3}
