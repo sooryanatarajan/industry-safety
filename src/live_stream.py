@@ -16,7 +16,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
 
-IDLE_TIMEOUT_S = 10.0
+from .calibration import CalibrationError, CalibrationSession
+from .inference import assess
+from .pose_extractor import draw_skeleton
+
+IDLE_TIMEOUT_S = 20.0      # camera is released if the dashboard stops polling this long
+IDLE_MESSAGE = "Camera released because the dashboard stopped watching."
 MAX_WIDTH = 640          # larger frames are shrunk: faster, same pose quality
 JPEG_QUALITY = 75
 
@@ -58,6 +63,10 @@ class LiveStream:
         self._jpeg, self._seq = None, 0
         self._stop = threading.Event()
         self._last_poll = time.monotonic()
+        # How to score for the colours on the video; set by the dashboard.
+        self.scoring = None
+        self._calibrating = None        # CalibrationSession while one is running
+        self._calibration_outcome = None
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -70,7 +79,7 @@ class LiveStream:
             while not self._stop.is_set():
                 started = time.monotonic()
                 if started - self._last_poll > self._idle_timeout:
-                    error = "Camera released because the dashboard stopped watching."
+                    error = IDLE_MESSAGE
                     break
                 ok, frame = self._capture.read()
                 if not ok:
@@ -81,7 +90,8 @@ class LiveStream:
                     frame = cv2.resize(frame, (MAX_WIDTH, round(h * MAX_WIDTH / w)))
                 result = extractor.process(frame)
                 window = extractor.buffer.window() if result.joints is not None else None
-                ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(result.overlay, cv2.COLOR_RGB2BGR),
+                overlay = self._coloured_overlay(result, window)
+                ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(overlay, cv2.COLOR_RGB2BGR),
                                        [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
                 now = time.monotonic()
                 if previous is not None:
@@ -90,6 +100,7 @@ class LiveStream:
                 previous = now
                 with self._cond:
                     self._snapshot = Snapshot(result, window, fps)
+                    self._collect_calibration(now, result)
                     if ok:
                         self._jpeg, self._seq = jpg.tobytes(), self._seq + 1
                     self._cond.notify_all()
@@ -106,6 +117,48 @@ class LiveStream:
                 self._jpeg = None
                 self._stop.set()
                 self._cond.notify_all()
+
+    def _coloured_overlay(self, result, window):
+        """Skeleton coloured by the risk of each body part, if scoring is set."""
+        scoring = self.scoring
+        if not scoring or window is None or result.points is None:
+            return result.overlay
+        scoring = dict(scoring)
+        use_wrists = scoring.pop("use_wrists", True)
+        try:
+            scored = assess(window, **scoring, hidden=result.hidden, webcam=True,
+                            wrist_angles=result.wrist_angles if use_wrists else None)
+        except Exception:
+            return result.overlay
+        levels = scored["parts"] if scored else {"trunk": None}
+        return draw_skeleton(result.frame_rgb.copy(), result.points, levels, result.hidden)
+
+    def _collect_calibration(self, now, result):
+        session = self._calibrating
+        if session is None or not session.add(now, result):
+            return
+        self._calibrating = None
+        try:
+            self._calibration_outcome = (session.finish(), None)
+        except CalibrationError as exc:
+            self._calibration_outcome = (None, str(exc))
+
+    def start_calibration(self, **timing):
+        with self._cond:
+            self._calibration_outcome = None
+            self._calibrating = CalibrationSession(time.monotonic(), **timing)
+
+    def calibration_message(self):
+        """Countdown text while calibrating, else None."""
+        with self._cond:
+            session = self._calibrating
+        return session.message(time.monotonic()) if session else None
+
+    def take_calibration(self):
+        """(Calibration, None) or (None, reason) once, after a session ends."""
+        with self._cond:
+            outcome, self._calibration_outcome = self._calibration_outcome, None
+        return outcome
 
     def snapshot(self):
         """Latest pose result. Calling this also keeps the camera alive."""

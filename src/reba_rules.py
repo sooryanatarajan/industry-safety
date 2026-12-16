@@ -126,6 +126,11 @@ class JointAngles:
     ankle_height_gap: np.ndarray    # in torso lengths
 
 
+def _forgive_backward(flexion, margin):
+    """Shrink backward (negative) angles toward zero by `margin` degrees."""
+    return np.where(flexion < 0, np.minimum(flexion + margin, 0.0), flexion)
+
+
 def joint_angles(joints, neck_neutral_deg=NECK_NEUTRAL_DEG):
     j = np.asarray(joints, dtype=np.float64)
     up = np.zeros(j.shape[:-2] + (3,))
@@ -225,17 +230,23 @@ COUPLING = {"good": 0, "fair": 1, "poor": 2, "unacceptable": 3}
 
 def score_reba(joints, load_kg=0.0, coupling="good", shock=False, activity=0,
                wrist_flexion=0.0, wrist_deviated=False, seated=False,
-               neck_neutral_deg=NECK_NEUTRAL_DEG):
+               neck_neutral_deg=NECK_NEUTRAL_DEG, arm_visible=(True, True),
+               neck_visible=True, neck_back_margin_deg=0.0):
     """Return a dict of REBA sub-scores; ``score`` is the final 1-15 value.
 
     ``activity`` (0-3): +1 static >1 min, +1 repeated >4/min, +1 rapid change
     or unstable base. These need timing context, so the caller supplies it.
     Both arms are scored and the worse one is used.
+    Arms ([right, left]) or a neck marked not visible score neutral, so a
+    guessed position can never raise the risk.
     """
     a = joint_angles(joints, neck_neutral_deg)
     trunk = reba_trunk_score(a.trunk_flexion,
                              (a.trunk_twist > TWIST_DEG) | (a.trunk_side_bend > SIDE_BEND_DEG))
-    neck = reba_neck_score(a.neck_flexion, a.neck_side_bend > NECK_SIDE_DEG)
+    neck = reba_neck_score(_forgive_backward(a.neck_flexion, neck_back_margin_deg),
+                           a.neck_side_bend > NECK_SIDE_DEG)
+    if not neck_visible:
+        neck = np.ones_like(neck)
     unilateral = (a.ankle_height_gap > UNILATERAL_ANKLE_GAP) & (not seated)
     legs = reba_leg_score(a.knee_flexion.max(axis=-1), unilateral, seated)
     posture_a = REBA_TABLE_A[trunk - 1, neck - 1, legs - 1]
@@ -245,7 +256,7 @@ def score_reba(joints, load_kg=0.0, coupling="good", shock=False, activity=0,
                                  (a.upper_arm_abduction > ABDUCTION_DEG))
     lower = reba_lower_arm_score(a.elbow_flexion)
     wrist = np.broadcast_to(reba_wrist_score(wrist_flexion, wrist_deviated), upper.shape)
-    sides_b = REBA_TABLE_B[upper - 1, lower - 1, wrist - 1]
+    sides_b = np.where(arm_visible, REBA_TABLE_B[upper - 1, lower - 1, wrist - 1], 1)
     score_b = np.clip(sides_b.max(axis=-1) + COUPLING[coupling], 1, 12)
 
     score_c = REBA_TABLE_C[score_a - 1, score_b - 1]
@@ -303,7 +314,8 @@ def rula_force_score(load_kg=0.0, static_or_repeated=False, shock=False):
 
 def score_rula(joints, load_kg=0.0, static_or_repeated=True, shock=False,
                wrist_flexion=0.0, wrist_deviated=False, wrist_twist=1,
-               legs_supported=True, neck_neutral_deg=NECK_NEUTRAL_DEG):
+               legs_supported=True, neck_neutral_deg=NECK_NEUTRAL_DEG,
+               arm_visible=(True, True), neck_visible=True, neck_back_margin_deg=0.0):
     """Return RULA sub-scores; ``score`` is the grand score 1-7 (worse side)."""
     a = joint_angles(joints, neck_neutral_deg)
     upper = rula_upper_arm_score(a.upper_arm_elevation, a.upper_arm_extension,
@@ -311,11 +323,15 @@ def score_rula(joints, load_kg=0.0, static_or_repeated=True, shock=False,
     # Out to the side of the body also counts for the lower arm.
     lower = rula_lower_arm_score(a.elbow_flexion, a.upper_arm_abduction > ABDUCTION_DEG)
     wrist = np.broadcast_to(rula_wrist_score(wrist_flexion, wrist_deviated), upper.shape)
-    arm_posture = RULA_TABLE_A[upper - 1, lower - 1, wrist - 1, wrist_twist - 1].max(axis=-1)
+    sides = RULA_TABLE_A[upper - 1, lower - 1, wrist - 1, wrist_twist - 1]
+    arm_posture = np.where(arm_visible, sides, 1).max(axis=-1)
     extra = int(static_or_repeated) + rula_force_score(load_kg, static_or_repeated, shock)
     wrist_arm = arm_posture + extra
 
-    neck = rula_neck_score(a.neck_flexion, side_bent=a.neck_side_bend > NECK_SIDE_DEG)
+    neck = rula_neck_score(_forgive_backward(a.neck_flexion, neck_back_margin_deg),
+                           side_bent=a.neck_side_bend > NECK_SIDE_DEG)
+    if not neck_visible:
+        neck = np.ones_like(neck)
     trunk = rula_trunk_score(a.trunk_flexion, a.trunk_twist > TWIST_DEG,
                              a.trunk_side_bend > SIDE_BEND_DEG)
     legs = 1 if legs_supported else 2

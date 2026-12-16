@@ -13,6 +13,46 @@ streamlit run app.py
 
 The dashboard listens on `localhost` only. Choose **Demo replay** to try it without a camera.
 
+## Real sensors (ESP32 pod)
+
+An ESP32 with a DHT22 or DHT11 (temperature, humidity) and an LDR board (light) can replace
+the sidebar sliders. Wiring and flashing steps are in `firmware/README.md`.
+
+- Sidebar: **Sensor source > Real pod**, pick the COM port, **Connect**.
+- The LDR board is digital: it only says "bright enough" or "too dark". Turn its
+  blue dial until it flips at the lowest light you accept; below that the tower
+  goes AMBER. (An analog LDR or a BH1750 would give real lux; the dashboard keeps
+  an analog calibration for boards that report a raw value.)
+- A push button on the pod, or a hand wave at an optional IR obstacle sensor,
+  counts as the Discomfort button and is logged the same way.
+- If the pod stops talking, the tower shows "Sensor reading unavailable" (AMBER)
+  instead of trusting old values.
+- **Supervisor: raise RED** sets the tower RED by hand for a hazard no sensor can
+  see. It is logged, and is an indication only.
+- Limits: the DHT22 is good to about ±0.5 °C and ±2–5% humidity (a DHT11 is rougher: ±2 °C, ±5%), readings are shown as whole numbers, light is pass/fail only, and there is no real flame sensor: the flame input stays
+  a simulated, experimental toggle. None of this replaces a fire alarm.
+
+## Show it off
+
+- **Guided demo:** click **▶ Guided demo** in the sidebar. A two-minute scripted
+  shift on the replay data walks through normal work, an amber alert, heat, a
+  discomfort report, an approved rotation, a red alert and the flame input.
+  It uses its own log, so your real records are untouched. Click
+  **Leave demo** to go back.
+- **Skeleton colours:** green is fine, amber means watch, red means fix, grey
+  means the camera cannot see that part.
+- **What to fix** and the **risk timeline** update live beside the video.
+- **Shift report** tab: station-by-station summary and where to start, as a
+  page you can download and print to PDF. It names no workers.
+
+## Getting good webcam readings
+
+1. Start monitoring, click **Calibrate**, step back and stand straight for a few
+   seconds. Redo it if the camera moves.
+2. Keep head and hips in view. Hidden body parts are not scored; without hips
+   there is no REBA score (seated RULA assumes an upright back).
+3. Alert timers ignore dips shorter than 1.5 s (a site limit you can change).
+
 ## Rebuild the models
 
 ```powershell
@@ -37,6 +77,9 @@ python -m pytest
 | `src/shift_engine.py` | Presets, 8-hour strain, LED rules, approval flow, audit log |
 | `src/ppo_rotation.py` | Masked PPO rotation and baselines |
 | `src/pose_extractor.py`, `src/inference.py`, `app.py` | Webcam/video pose and dashboard |
+| `src/calibration.py`, `src/smoothing.py` | Standing calibration and jitter filter |
+| `src/sensor_pod.py`, `firmware/` | ESP32 sensor pod: USB reader, light calibration, firmware and wiring |
+| `src/advice.py`, `src/report.py`, `src/demo.py` | Body-part colours and fix advice, shift report, guided demo |
 | `src/live_stream.py` | Full-frame-rate camera stream to the browser (this machine only) |
 
 ## CP3D joint mapping
@@ -84,9 +127,10 @@ rule on B and C, and ties it on A, where alternating is already optimal.
   of injury-risk prediction. The dashboard's alerts use the rules directly.
 - **CP3D training data has no "Very High" examples** (no load, grip or duration
   information), so the network cannot be trusted for that tier.
-- **Not observable from 15 joints:** wrist bend/twist, raised shoulders, arm
-  support, load and grip. Wrists default to neutral, so Use Case C (sewing,
-  bangle work) **under-scores wrist risk** unless an assessor adds it.
+- **Wrist bend is only approximate**, estimated from rough hand points on the
+  webcam (not in demo replay), and cannot tell flexion from sideways bend or
+  twist. Check Use Case C wrist risk by eye.
+- **Not observable at all:** raised shoulders, arm support, load and grip.
 - **Rotation strain numbers are a simulation.** Station rates were chosen so the
   unrotated shift peaks near 691; the reduction shows the scheduler works under
   that model, not a measured health benefit.
@@ -94,7 +138,7 @@ rule on B and C, and ties it on A, where alternating is already optimal.
 - **Sensors are simulated** in the dashboard; ESP32 firmware is not included.
 - The LED tower only informs people. It never controls machinery and is not a
   fire alarm. The IR flame input is experimental.
-- Webcam use assumes a roughly level camera with the whole body in view.
+- Webcam use works best with the whole body in view and after calibration.
 
 ## Privacy
 

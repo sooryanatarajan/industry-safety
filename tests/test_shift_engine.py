@@ -89,9 +89,19 @@ def test_posture_alerts_need_to_be_held():
     assert t.update(0, 2, r).state == "GREEN"
     assert t.update(29, 2, r).state == "GREEN"
     assert t.update(30, 2, r).state == "AMBER"
-    assert t.update(31, 0, r).state == "GREEN"   # posture recovered: timer resets
+    assert t.update(31, 0, r).state == "AMBER"   # too brief to count as recovery
+    assert t.update(33, 0, r).state == "GREEN"   # posture recovered: timer resets
     assert t.update(40, 3, r).state == "GREEN"
     assert t.update(50, 3, r).state == "RED"
+
+
+def test_one_bad_frame_does_not_reset_the_hold_timer():
+    t, r = tower(), se.SensorReading()
+    for second in range(0, 30, 2):
+        t.update(second, 2, r)
+    t.update(29, None, r)                        # person lost for a moment
+    assert t.update(29.5, 2, r).state == "GREEN"
+    assert t.update(30, 2, r).state == "AMBER"
 
 
 # ---------------------------------------------------------------- audit + approval

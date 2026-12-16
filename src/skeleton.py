@@ -72,3 +72,18 @@ def normalize(joints, eps=1e-6):
     centred = joints - joints[..., MID_HIP:MID_HIP + 1, :]
     torso = np.linalg.norm(centred[..., NECK, :], axis=-1)
     return (centred / np.maximum(torso, eps)[..., None, None]).astype(np.float32)
+
+
+def assume_upright_trunk(window):
+    """Move the hips straight below the neck (for seated work behind a table)."""
+    out = np.array(window, dtype=np.float32)
+    neck = out[:, NECK]
+    length = np.linalg.norm(neck - out[:, MID_HIP], axis=1, keepdims=True)
+    mid = neck - length * np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    shoulders = out[:, R_SHO] - out[:, L_SHO]
+    shoulders[:, 1] = 0.0
+    shoulders /= np.maximum(np.linalg.norm(shoulders, axis=1, keepdims=True), 1e-6)
+    out[:, MID_HIP] = mid
+    out[:, R_HIP] = mid + 0.2 * shoulders
+    out[:, L_HIP] = mid - 0.2 * shoulders
+    return out

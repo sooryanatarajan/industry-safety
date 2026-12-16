@@ -1,21 +1,28 @@
 """ERGOSENSE dashboard.   streamlit run app.py"""
 import base64
 import time
+from collections import deque
+from dataclasses import replace
 
 import cv2
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 
+from src import demo as demo_mod
 from src import ppo_rotation as pr
+from src import sensor_pod as pod_mod
 from src import reba_rules as rr
 from src import shift_engine as se
+from src.advice import tips
 from src.cp3d_loader import DATA_DIR, VAL_SUBJECTS, load_subject
 from src.inference import assess, load_network
-from src.live_stream import LiveStream, StreamServer, open_webcam
+from src.live_stream import IDLE_MESSAGE, LiveStream, StreamServer, open_webcam
 from src.pose_extractor import (MEDIAPIPE_NECK_NEUTRAL_DEG, PoseExtractor,
                                 RollingBuffer, render_skeleton)
+from src.report import ExposureTracker, build_report
 
 st.set_page_config(page_title="ERGOSENSE", page_icon="🦺", layout="wide")
 
@@ -60,6 +67,17 @@ ss.setdefault("controllers", {})
 ss.setdefault("monitors", {})
 ss.setdefault("discomfort", set())     # (use_case, station, worker)
 ss.setdefault("source_state", None)
+ss.setdefault("calibration", None)
+ss.setdefault("exposure", ExposureTracker())
+ss.setdefault("history", {})           # (use_case, station) -> recent (time, score, tier)
+ss.setdefault("last_tick", None)
+ss.setdefault("demo", None)
+ss.setdefault("saved", None)           # the real session, kept aside during a demo
+ss.setdefault("manual_red", set())     # (use_case, station) where a supervisor raised RED
+ss.setdefault("pod_port", None)
+ss.setdefault("light_cal", pod_mod.LightCalibration.load())
+ss.setdefault("cal_dark", None)
+DEMO_LOG = se.AUDIT_PATH.with_name("audit_demo.jsonl")
 
 
 def controller(key):
@@ -86,15 +104,148 @@ def close_source():
     ss.source_state = None
 
 
+# ---------------------------------------------------------------- guided demo
+def demo_running():
+    return ss.demo is not None and not ss.demo["finished"]
+
+
+def demo_now():
+    """(index, step) of the demo step in progress, else (None, None)."""
+    if not demo_running():
+        return None, None
+    return demo_mod.step_at(ss.demo["steps"], time.monotonic() - ss.demo["start"])
+
+
+def start_demo(key):
+    """Run the demo on its own audit log and state, so real records stay clean."""
+    close_source()
+    ss.saved = {k: ss[k] for k in ("audit", "controllers", "monitors", "discomfort",
+                                   "exposure", "history", "calibration", "manual_red")}
+    DEMO_LOG.unlink(missing_ok=True)
+    ss.audit, ss.controllers, ss.monitors = se.AuditLog(DEMO_LOG), {}, {}
+    ss.discomfort, ss.exposure, ss.history = set(), ExposureTracker(), {}
+    ss.manual_red = set()
+    steps = demo_mod.script(se.USE_CASES[key])
+    ss.demo = {"key": key, "steps": steps, "start": time.monotonic(), "idx": None,
+               "finished": False}
+
+
+def leave_demo():
+    close_source()
+    for k, v in (ss.saved or {}).items():
+        ss[k] = v
+    ss.saved = ss.demo = None
+
+
+def enter_demo_step(step):
+    """Set up the replay and perform the step's scripted action, once."""
+    open_source(REPLAY, demo_mod.DEMO_SUBJECT, step.action, "")
+    ss.source_state["frame"] = demo_mod.best_start(
+        replay_clips(demo_mod.DEMO_SUBJECT)[step.action], step, uc)
+    if step.do == "discomfort":
+        ss.discomfort.add((key, station, worker))
+        ctrl.worker_discomfort(worker, station)
+    elif step.do == "rotation":
+        ctrl.suggest()
+        ctrl.approve("supervisor (demo)")
+        ctrl.clear_flag(worker, station)         # supervisor followed up
+        ss.discomfort.discard((key, station, worker))
+
+
+# ---------------------------------------------------------------- sensor pod
+SIMULATED, REAL_POD = "Simulated (sliders)", "Real pod (ESP32 over USB)"
+
+
+def pod_controls():
+    """Port picker and connect button. Returns the connected pod, or None."""
+    ports = pod_mod.list_ports()
+    if not ports:
+        st.sidebar.warning("No USB serial device found. Plug the ESP32 in with a data cable "
+                           "and close the Arduino Serial Monitor, then refresh.")
+        st.sidebar.button("Refresh ports")
+        return None
+    description = dict(ports)
+    port = st.sidebar.selectbox("Port", list(description),
+                                format_func=lambda d: f"{d} — {description[d]}")
+    left, right = st.sidebar.columns(2)
+    if left.button("Connect", width="stretch"):
+        try:
+            pod_mod.connect(port)
+            ss.pod_port = port
+        except Exception as exc:
+            st.sidebar.error(f"Could not open {port}: {exc}. Is the Serial Monitor open?")
+    if right.button("Disconnect", width="stretch") and ss.pod_port:
+        pod_mod.disconnect(ss.pod_port)
+        ss.pod_port = None
+    return pod_mod.get(ss.pod_port) if ss.pod_port else None
+
+
+def light_calibration(pod, fallback_lux):
+    """Digital LDR board: set the dial. Analog LDR: two marks give approximate lux."""
+    reading = pod.reading() if pod else None
+    if reading is not None and reading.light_raw is None and reading.dark is not None:
+        with st.sidebar.expander("Light sensor (digital LDR board)"):
+            st.write(f"Now: **{'too dark' if reading.dark else 'bright enough'}**")
+            st.caption(f"Turn the blue dial on the board until its LED flips at the lowest "
+                       f"light level you accept (site minimum: {uc.limits.lux_min:g} lux). "
+                       "Below that the tower goes AMBER. If it says too dark in a bright "
+                       "room, flip DARK_IS_HIGH in the firmware.")
+        return fallback_lux
+    with st.sidebar.expander("Light sensor calibration (analog LDR)"):
+        raw = reading.light_raw if reading else None
+        st.caption(f"LDR raw value now: {raw}" if raw is not None else
+                   "Connect the pod to set up the light sensor.")
+        bright_lux = st.number_input("Lux in the bright spot (phone light-meter app)",
+                                     50.0, 5000.0, 500.0, 50.0)
+        a, b = st.columns(2)
+        if a.button("1. Mark DARK", width="stretch", disabled=raw is None,
+                    help="Cover the LDR completely, then press."):
+            ss.cal_dark = raw
+        if b.button("2. Mark BRIGHT", width="stretch", disabled=raw is None or ss.cal_dark is None,
+                    help="Put the LDR in the spot you gave the lux for, then press."):
+            cal = pod_mod.LightCalibration(ss.cal_dark, raw, bright_lux)
+            if cal.usable:
+                ss.light_cal = cal
+                cal.save()
+                st.toast("Light calibrated ✓")
+            else:
+                st.error("Dark and bright readings are too close. Cover the sensor fully "
+                         "for step 1 and use a clearly brighter spot for step 2.")
+        if ss.light_cal:
+            st.caption(f"Calibrated: dark {ss.light_cal.dark_raw}, bright "
+                       f"{ss.light_cal.bright_raw} = {ss.light_cal.bright_lux:.0f} lux")
+        else:
+            st.caption("Not calibrated yet. The light value below is used instead.")
+        return st.slider("Light used until calibrated (lux)", 0, 1500, fallback_lux, 10)
+
+
 # ---------------------------------------------------------------- sidebar
 st.sidebar.title("🦺 ERGOSENSE")
 st.sidebar.caption("Worker-first · video stays on this device · nothing is recorded")
 
 key = st.sidebar.selectbox(
-    "Use case", list(se.USE_CASES), key="use_case",
+    "Use case", list(se.USE_CASES), key="use_case", disabled=demo_running(),
     format_func=lambda k: f"{k} — {se.USE_CASES[k].name}", index=1)
 uc = se.USE_CASES[key]
 ctrl = controller(key)
+
+if ss.demo is None:
+    if st.sidebar.button("▶ Guided demo (about 2 min)", width="stretch"):
+        start_demo(key)
+        st.rerun()
+elif demo_running():
+    if st.sidebar.button("⏹ Stop demo", width="stretch"):
+        ss.demo["finished"] = True
+        st.rerun()
+else:
+    st.sidebar.success("Demo finished. Open the Shift report tab.")
+    if st.sidebar.button("Leave demo and go back to normal", width="stretch"):
+        leave_demo()
+        st.rerun()
+_, demo_step = demo_now()
+locked = demo_step is not None
+if locked:
+    st.sidebar.caption("Sensors and task settings are set by the demo.")
 
 station = st.sidebar.selectbox(
     "Station being monitored", range(4), key=f"station_{key}",
@@ -104,22 +255,44 @@ worker = st.sidebar.selectbox(
     "Worker at this station", range(4), index=here[0] if here else 0,
     format_func=lambda w: se.WORKERS[w], key=f"worker_{key}_{station}_{ctrl.state.slot}")
 
-st.sidebar.subheader("Sensor pod (simulated)")
-temp = st.sidebar.slider("SHT40 temperature (°C)", 10.0, 50.0, 26.0, 0.5)
-rh = st.sidebar.slider("SHT40 relative humidity (%)", 10, 100, 50)
-lux = st.sidebar.slider("BH1750 light (lux)", 0, 1500, 650, 10)
-flame = st.sidebar.toggle("IR flame input (experimental)", False)
+st.sidebar.subheader("Sensors")
+pick = lambda name, manual: getattr(demo_step, name) if locked else manual
+source = st.sidebar.radio("Sensor source", [SIMULATED, REAL_POD], disabled=locked,
+                          label_visibility="collapsed")
+use_pod = source == REAL_POD and not locked
+wave_press = False
+if use_pod:
+    pod = pod_controls()
+    temp, rh = 26.0, 50
+    lux = light_calibration(pod, 650)
+    wave_press = st.sidebar.checkbox(
+        "IR sensor: a hand wave presses Discomfort", False,
+        help="Needs the IR obstacle sensor wired and ENABLE_IR set in the firmware.")
+else:
+    temp = st.sidebar.slider("Temperature (°C)", 10.0, 50.0, pick("temp", 26.0), 0.5,
+                             disabled=locked)
+    rh = st.sidebar.slider("Relative humidity (%)", 10, 100, pick("rh", 50), disabled=locked)
+    lux = st.sidebar.slider("Light (lux)", 0, 1500, pick("lux", 650), 10, disabled=locked)
+flame = st.sidebar.toggle("IR flame input (experimental, simulated)", pick("flame", False),
+                          disabled=locked)
 st.sidebar.caption("Not a fire alarm. Follow site emergency procedures.")
 
 st.sidebar.subheader("Task modifiers")
-load_kg = st.sidebar.slider("Load handled (kg)", 0.0, 25.0, 0.0, 0.5)
+load_kg = st.sidebar.slider("Load handled (kg)", 0.0, 25.0, pick("load_kg", 0.0), 0.5,
+                            disabled=locked)
 if uc.scorer == "reba":
-    coupling = st.sidebar.selectbox("Grip (coupling)", list(rr.COUPLING))
+    couplings = list(rr.COUPLING)
+    coupling = st.sidebar.selectbox("Grip (coupling)", couplings,
+                                    index=couplings.index(pick("coupling", "good")),
+                                    disabled=locked)
     activity = st.sidebar.slider(
-        "REBA activity score", 0, 3, 0,
+        "REBA activity score", 0, 3, pick("activity", 0), disabled=locked,
         help="+1 static over 1 min, +1 repeated over 4/min, +1 rapid change")
 else:
     coupling, activity = "good", 0
+use_wrists = st.sidebar.checkbox(
+    "Measure wrist bend (approximate)", True,
+    help="Estimated from the hand points seen by the webcam. Not available in demo replay.")
 
 with st.sidebar.expander("Site limits (set by safety committee)"):
     d = uc.limits
@@ -130,7 +303,11 @@ with st.sidebar.expander("Site limits (set by safety committee)"):
         lux_min=st.number_input("Min light lux", value=d.lux_min, key=f"lx{key}"),
         high_hold_s=st.number_input("High posture hold (s)", value=d.high_hold_s, key=f"hh{key}"),
         very_high_hold_s=st.number_input("Very high posture hold (s)", value=d.very_high_hold_s, key=f"vh{key}"),
+        recovery_s=st.number_input("Recovery before timer resets (s)", value=d.recovery_s, key=f"rc{key}"),
     )
+if locked:   # short holds so the demo moves along
+    limits = replace(limits, high_hold_s=demo_mod.HOLD_HIGH_S,
+                     very_high_hold_s=demo_mod.HOLD_VERY_HIGH_S)
 monitor(key, station).tower.limits = limits
 
 
@@ -138,7 +315,7 @@ monitor(key, station).tower.limits = limits
 def open_source(kind, subject, action, path):
     close_source()
     s = {"kind": kind, "stream": None, "url": None, "buffer": RollingBuffer(),
-         "frame": 0, "subject": subject, "action": action, "error": None}
+         "frame": 0, "subject": subject, "action": action, "error": None, "path": path}
     if kind != REPLAY:
         capture = open_webcam() if kind == WEBCAM else cv2.VideoCapture(path)
         if not capture.isOpened():
@@ -152,26 +329,32 @@ def open_source(kind, subject, action, path):
 
 
 def next_replay_frame():
-    """Advance the demo replay; return (image, joints_window)."""
+    """Advance the demo replay; return the joints window."""
     s = ss.source_state
     clip = replay_clips(s["subject"])[s["action"]]
     for _ in range(FRAMES_PER_TICK):
         s["buffer"].push(clip[s["frame"] % len(clip)])
         s["frame"] += 1
-    window = s["buffer"].window()
-    return render_skeleton(window[-1]), window
+    return s["buffer"].window()
 
 
-def pose_note(result):
+def pose_note(result, scorer):
     if result is None:
         return "Starting the camera…"
     if result.joints is None:
         return "No person detected."
-    if not result.hips_visible:
-        return "Hips not visible: trunk angle is unreliable. Move the camera back."
-    if not result.legs_visible:
-        return "Legs not visible: they are scored as neutral."
-    return None
+    hidden = result.hidden
+    if "hips" in hidden:
+        if scorer == "reba":
+            return "Can't see your hips, so no score. Move the camera back."
+        return "Can't see your hips: your back is assumed upright."
+    unseen = [p for p in hidden if p != "legs"]
+    notes = []
+    if unseen:
+        notes.append(f"Can't see your {' or '.join(unseen)}, so not scored.")
+    if "legs" in hidden and scorer == "reba":
+        notes.append("Legs not visible: scored as neutral.")
+    return " ".join(notes) or None
 
 
 LED_HEX = {"GREEN": "#1a9e4b", "AMBER": "#f2a900", "RED": "#d93025"}
@@ -199,33 +382,177 @@ def led_html(status):
             f"{status.state}</div><div>{status.label}</div></div></div>")
 
 
+def sensor_tiles_html(temp_c, rh, lux, too_dark, limits, source):
+    """Three big tiles: temperature, humidity, light. Colour follows the site limits."""
+    colours = {"ok": LED_HEX["GREEN"], "warn": LED_HEX["AMBER"], "bad": LED_HEX["RED"],
+               "none": "#8a8a8a"}
+
+    def tile(label, value, unit, state, note):
+        colour = colours[state]
+        return (f"<div style='flex:1;min-width:170px;border-left:8px solid {colour};"
+                f"background:rgba(128,128,128,0.13);border-radius:10px;padding:10px 16px'>"
+                f"<div style='font-size:0.9rem;opacity:0.8'>{label}</div>"
+                f"<div style='font-size:2.6rem;font-weight:700;line-height:1.15'>{value}"
+                f"<span style='font-size:1.15rem;font-weight:400;opacity:0.8'>{unit}</span></div>"
+                f"<div style='font-size:0.95rem;font-weight:600;color:{colour}'>{note}</div></div>")
+
+    if temp_c is None:
+        t = tile("Temperature", "—", "", "none", "No reading")
+    elif temp_c >= limits.temp_critical_c:
+        t = tile("Temperature", f"{temp_c:.0f}", " °C", "bad",
+                 f"Critical (limit {limits.temp_critical_c:g} °C)")
+    elif temp_c >= limits.temp_amber_c:
+        t = tile("Temperature", f"{temp_c:.0f}", " °C", "warn",
+                 f"Above the {limits.temp_amber_c:g} °C limit")
+    else:
+        t = tile("Temperature", f"{temp_c:.0f}", " °C", "ok", "Within limits")
+
+    if rh is None:
+        h = tile("Humidity", "—", "", "none", "No reading")
+    elif rh > limits.rh_max_pct:
+        h = tile("Humidity", f"{rh:.0f}", " %", "warn", f"Above the {limits.rh_max_pct:g}% limit")
+    else:
+        h = tile("Humidity", f"{rh:.0f}", " %", "ok", "Within limits")
+
+    if too_dark is not None:                       # digital light board: pass or fail
+        light = (tile("Light", "Too dark", "", "warn", "Below the level set on the sensor")
+                 if too_dark else tile("Light", "OK", "", "ok", "Bright enough"))
+    elif lux is None:
+        light = tile("Light", "—", "", "none", "No reading")
+    elif lux < limits.lux_min:
+        light = tile("Light", f"{lux:.0f}", " lux", "warn", f"Below the {limits.lux_min:g} lux minimum")
+    else:
+        light = tile("Light", f"{lux:.0f}", " lux", "ok", f"Above the {limits.lux_min:g} lux minimum")
+
+    return (f"<div style='font-size:0.85rem;opacity:0.7;margin-bottom:4px'>Sensors: {source}</div>"
+            f"<div style='display:flex;gap:12px;flex-wrap:wrap;margin-bottom:10px'>{t}{h}{light}</div>")
+
+
+LEGEND = ("<div style='font-size:0.85rem;margin-top:4px'>"
+          "<span style='color:#3cc85a'>●</span> fine &nbsp; <span style='color:#faaa00'>●</span> watch "
+          "&nbsp; <span style='color:#eb3c3c'>●</span> fix &nbsp; <span style='color:#787878'>●</span> not seen"
+          "</div>")
+
+
+def step_demo():
+    """Move the demo on when its time is up. Reruns the page on a change."""
+    d = ss.demo
+    if d is None or d["finished"]:
+        return
+    elapsed = time.monotonic() - d["start"]
+    idx, step = demo_mod.step_at(d["steps"], elapsed)
+    if idx != d["idx"]:
+        d["idx"] = idx
+        if step is None:
+            d["finished"] = True
+        else:
+            enter_demo_step(step)
+        st.rerun()
+    st.progress(min(elapsed / demo_mod.total_seconds(d["steps"]), 1.0),
+                text=f"Demo step {idx + 1} of {len(d['steps'])}: {step.title}")
+    st.info(step.text)
+
+
+def sensor_inputs():
+    """(temp, rh, lux, too_dark, note) for this tick, from the sliders or the real pod."""
+    if not use_pod:
+        return temp, rh, lux, None, None
+    pod = pod_mod.get(ss.pod_port) if ss.pod_port else None
+    if pod is None:
+        return None, None, None, None, "Sensor pod not connected. Pick a port and press Connect."
+    reading = pod.reading()
+    if reading is None or not pod.connected():
+        return None, None, None, None, (pod.error or "Sensor pod not responding. Check the "
+                                        "cable and that the firmware is running.")
+    digital = reading.light_raw is None and reading.dark is not None
+    if digital:
+        light, too_dark, note = None, reading.dark, None
+    else:
+        too_dark = None
+        light = ss.light_cal.to_lux(reading.light_raw) if ss.light_cal else lux
+        if reading.light_raw is None:
+            light = None
+        note = (None if ss.light_cal else
+                "Light is not calibrated: the sidebar light value is being used.")
+    if pod.take_presses(wave_press) and not locked:
+        ss.discomfort.add((key, station, worker))
+        ctrl.worker_discomfort(worker, station)
+        st.toast("Discomfort pressed on the pod. Logged.")
+    return reading.temp_c, reading.rh_pct, light, too_dark, note
+
+
 @st.fragment(run_every=0.5)
 def live_panel():
+    step_demo()
     s = ss.source_state
     result, image, note, window, snap = None, None, None, None, None
-    legs, neck = True, rr.NECK_NEUTRAL_DEG
+    neck = rr.NECK_NEUTRAL_DEG
+    seen = {}                     # what the camera can and cannot see
     if s and not s["error"]:
         if s["kind"] == REPLAY:
-            image, window = next_replay_frame()
+            window = next_replay_frame()
         else:
             snap = s["stream"].snapshot()
+            if snap.error == IDLE_MESSAGE:
+                # The page went quiet (background tab, busy machine) and the camera
+                # switched itself off. The user is back, so start it again.
+                open_source(s["kind"], s["subject"], s["action"], s["path"])
+                st.rerun()
             if snap.error:
                 s["error"] = snap.error
                 snap = None
             else:
-                note, window = pose_note(snap.result), snap.window
-                legs = snap.result is not None and snap.result.legs_visible
+                s["stream"].scoring = dict(
+                    scorer=uc.scorer, load_kg=load_kg, coupling=coupling, activity=activity,
+                    neck_neutral_deg=MEDIAPIPE_NECK_NEUTRAL_DEG, calibration=ss.calibration,
+                    use_wrists=use_wrists)
+                note, window = pose_note(snap.result, uc.scorer), snap.window
                 neck = MEDIAPIPE_NECK_NEUTRAL_DEG
+                if snap.result is not None:
+                    seen = {"webcam": True, "hidden": snap.result.hidden,
+                            "wrist_angles": snap.result.wrist_angles if use_wrists else None,
+                            "calibration": ss.calibration}
+                outcome = s["stream"].take_calibration()
+                if outcome is not None:
+                    calibration, problem = outcome
+                    if calibration is not None:
+                        ss.calibration = calibration
+                        seen["calibration"] = calibration
+                        st.toast("Calibrated ✓")
+                    else:
+                        s["calibration_problem"] = problem
         if window is not None:
-            result = assess(window, uc.scorer, load_kg, coupling, activity, neck, legs,
-                            network())
+            result = assess(window, uc.scorer, load_kg, coupling, activity, neck,
+                            network=network(), **seen)
+        if s["kind"] == REPLAY and window is not None:
+            levels = result["parts"] if result else None
+            image = render_skeleton(window[-1], levels=levels)
 
+    advice = []
+    now = time.monotonic()
+    dt = min(now - ss.last_tick, 1.5) if ss.last_tick is not None else 0.5
+    ss.last_tick = now
+    if result:
+        advice = tips(result, result["load_kg"], uc.scorer, seen.get("hidden", ()),
+                      result["torque_nm"] is not None)
+        ss.exposure.record(key, f"S{station + 1}", dt, result["tier"], result["score"],
+                           [k for k, _ in advice])
+        ss.history.setdefault((key, station), deque(maxlen=360)).append(
+            (now, result["score"], result["tier"]))
+
+    temp_now, rh_now, lux_now, too_dark, pod_note = sensor_inputs()
     reading = se.SensorReading(
-        temp_c=temp, rh_pct=rh, lux=lux, ir_flame=flame,
-        discomfort=any(k == key and st_ == station for k, st_, _ in ss.discomfort))
+        temp_c=temp_now, rh_pct=rh_now, lux=lux_now, too_dark=too_dark, ir_flame=flame,
+        discomfort=any(k == key and st_ == station for k, st_, _ in ss.discomfort),
+        manual_red=(key, station) in ss.manual_red)
     mon = monitor(key, station)
-    status = mon.update(time.monotonic(), result["tier"] if result else None, reading,
+    status = mon.update(now, result["tier"] if result else None, reading,
                         se.WORKERS[worker])
+
+    st.markdown(sensor_tiles_html(
+        temp_now, rh_now, lux_now, too_dark, mon.tower.limits,
+        "ESP32 pod" if use_pod else "simulated, from the sidebar sliders"),
+        unsafe_allow_html=True)
 
     feed, readout = st.columns([3, 2])
     with feed:
@@ -234,13 +561,22 @@ def live_panel():
             st.markdown(f"<img src='{s['url']}' style='width:100%;border-radius:8px' "
                         f"alt='live video with pose skeleton'>", unsafe_allow_html=True)
             if snap.fps:
-                st.caption(f"{snap.fps:.0f} frames per second")
+                st.caption(f"{snap.fps:.0f} frames per second · " +
+                           (f"calibrated (corrected {ss.calibration.tilt_deg:.0f}° of tilt)"
+                            if ss.calibration else "not calibrated"))
+            countdown = s["stream"].calibration_message()
+            if countdown:
+                st.info(countdown)
+            elif s.get("calibration_problem"):
+                st.error(s["calibration_problem"])
         elif image is not None:
             show_frame(image)
         elif s and s["error"]:
             st.error(s["error"])
         else:
             st.info("Press **Start monitoring** to begin. Sensor alerts work without video.")
+        if image is not None or snap is not None:
+            st.markdown(LEGEND, unsafe_allow_html=True)
         if note:
             st.warning(note)
     with readout:
@@ -250,6 +586,8 @@ def live_panel():
             st.write(f"• {reason}")
         if status.notify:
             st.caption("Notified: " + ", ".join(n.replace("_", " ") for n in status.notify))
+        if pod_note:                                       # only problems; tiles show readings
+            (st.warning if temp_now is None else st.caption)(pod_note)
         st.divider()
         name = uc.scorer.upper()
         top = 15 if uc.scorer == "reba" else 7
@@ -257,14 +595,54 @@ def live_panel():
         a.metric(f"{name} score", f"{result['score']} / {top}" if result else "—")
         b.metric("Risk tier", result["tier_name"] if result else "—")
         c, d_ = st.columns(2)
-        c.metric("L5/S1 torque (estimate)", f"{result['torque_nm']:.0f} Nm" if result else "—")
+        has_torque = result is not None and result["torque_nm"] is not None
+        c.metric("L5/S1 torque (estimate)",
+                 f"{result['torque_nm']:.0f} Nm" if has_torque else "—")
         if uc.scorer == "reba":
             have = result is not None and result["model_score"] is not None
             d_.metric("ST-GCN estimate (no load)",
                       f"{result['model_score']:.1f}" if have else "—")
         if result:
-            st.caption(f"Trunk {result['trunk_flexion']:.0f}° · neck "
-                       f"{result['neck_flexion']:.0f}° · upper arm {result['arm_elevation']:.0f}°")
+            hidden = seen.get("hidden", ())
+            parts = [
+                "Trunk —" if "hips" in hidden else f"Trunk {result['trunk_flexion']:.0f}°",
+                "neck —" if "head" in hidden else f"neck {result['neck_flexion']:.0f}°",
+                "upper arm —" if result["arm_elevation"] is None
+                else f"upper arm {result['arm_elevation']:.0f}°",
+            ]
+            if seen.get("wrist_angles") is not None:
+                parts.append(f"wrist {result['wrist_bend']:.0f}°")
+            st.caption(" · ".join(parts))
+            st.markdown("**What to fix**")
+            for _, text in advice:
+                st.write(f"• {text}")
+            if not advice:
+                st.write("• Nothing to fix in this posture.")
+            st.caption("General hints from joint angles, not a workstation assessment.")
+
+
+@st.fragment(run_every=5)      # the chart is heavy to redraw; keep it off the video's back
+def timeline_panel():
+    history = ss.history.get((key, station))
+    if not history or len(history) < 3:
+        st.caption("The risk timeline appears once monitoring has started.")
+        return
+    now = time.monotonic()
+    xs = [t - now for t, _, _ in history]
+    ys = [score for _, score, _ in history]
+    bands = ([(0.5, 3.5), (3.5, 7.5), (7.5, 10.5), (10.5, 15.5)] if uc.scorer == "reba"
+             else [(0.5, 2.5), (2.5, 4.5), (4.5, 6.5), (6.5, 7.5)])
+    fig = go.Figure()
+    for (lo, hi), colour in zip(bands, ("#1a9e4b", "#9ac31c", "#f2a900", "#d93025")):
+        fig.add_hrect(y0=lo, y1=hi, fillcolor=colour, opacity=0.16, line_width=0)
+    fig.add_scatter(x=xs, y=ys, mode="lines", line=dict(color="#2a78d6", width=2),
+                    line_shape="hv", showlegend=False)
+    fig.update_layout(height=210, margin=dict(l=10, r=10, t=10, b=10),
+                      xaxis=dict(title="seconds ago", range=[-180, 0]),
+                      yaxis=dict(title=uc.scorer.upper(), range=[0.5, bands[-1][1]]))
+    st.plotly_chart(fig, width="stretch")
+    risky = sum(1 for _, _, tier in history if tier >= 2) / len(history)
+    st.caption(f"{100 * risky:.0f}% of the last {len(history) / 2:.0f} s was at High or Very High risk.")
 
 
 def station_tab():
@@ -295,7 +673,26 @@ def station_tab():
     if c4.button("Stop", width="stretch"):
         close_source()
 
+    if kind != REPLAY:
+        stream = (ss.source_state or {}).get("stream")
+        seated = uc.scorer == "rula"
+        a, b, c = st.columns([2, 1, 4])
+        if a.button(f"📏 Calibrate ({'sit upright' if seated else 'stand straight'})",
+                    width="stretch", disabled=stream is None):
+            ss.source_state.pop("calibration_problem", None)
+            stream.start_calibration(seated=seated)
+        if b.button("Reset", width="stretch", disabled=ss.calibration is None):
+            ss.calibration = None
+            st.rerun()
+        c.caption(("Start monitoring, click Calibrate, then sit upright at your table, "
+                   "looking straight ahead, arms relaxed." if seated else
+                   "Start monitoring, click Calibrate, step back so your whole body shows, "
+                   "and stand straight with arms relaxed.") +
+                  " Redo it if you or the camera move to a new spot.")
+
     live_panel()
+    st.markdown("**Risk over the last 3 minutes**")
+    timeline_panel()
 
     st.divider()
     st.markdown(f"**Worker controls — {se.WORKERS[worker]} at S{station + 1}**")
@@ -312,6 +709,20 @@ def station_tab():
         st.toast("Response logged")
     st.caption("Pressing either worker button removes this station from your rotation "
                "options until a supervisor has followed up with you. No penalty.")
+    m1, m2 = st.columns([1, 2])
+    if (key, station) not in ss.manual_red:
+        if m1.button("🚨 Supervisor: raise RED", width="stretch"):
+            ss.manual_red.add((key, station))
+            ss.audit.log("manual_red_raised", key, f"S{station + 1}", actor="supervisor",
+                         details="supervisor raised RED by hand")
+            st.rerun()
+    elif m1.button("Clear manual RED", width="stretch"):
+        ss.manual_red.discard((key, station))
+        ss.audit.log("manual_red_cleared", key, f"S{station + 1}", actor="supervisor",
+                     details="supervisor cleared the manual RED")
+        st.rerun()
+    m2.caption("For a hazard no sensor can see, such as smoke or a spill. An indication only: "
+               "follow site emergency procedures. It never stops or controls machinery.")
 
 
 # ---------------------------------------------------------------- rotation tab
@@ -412,6 +823,15 @@ def rotation_tab():
         index=[f"S{i + 1} {s.name}" for i, s in enumerate(uc.stations)]), horizontal=True)
 
 
+def report_tab():
+    html = build_report(uc, ss.exposure, ss.audit.entries(), ctrl.state, shift_comparison(key))
+    st.download_button("Download report (HTML, open and print to PDF)", html,
+                       "ergosense_shift_report.html", "text/html", type="primary")
+    st.caption("Built from what was monitored and logged in this session. Workstation-focused: "
+               "it does not rank workers.")
+    components.html(html, height=1000, scrolling=True)
+
+
 def audit_tab():
     entries = ss.audit.entries()
     st.write(f"{len(entries)} events. Alerts, responses, approvals, rejections and "
@@ -426,10 +846,13 @@ def audit_tab():
 
 
 st.title(f"Use Case {key}: {uc.name}")
-tab1, tab2, tab3 = st.tabs(["Live station", "Rotation & shift strain", "Safety committee log"])
+tab1, tab2, tab3, tab4 = st.tabs(["Live station", "Rotation & shift strain",
+                                  "Safety committee log", "Shift report"])
 with tab1:
     station_tab()
 with tab2:
     rotation_tab()
 with tab3:
     audit_tab()
+with tab4:
+    report_tab()

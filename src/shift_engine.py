@@ -44,6 +44,7 @@ class SiteLimits:
     lux_min: float = 300.0
     high_hold_s: float = 30.0
     very_high_hold_s: float = 10.0
+    recovery_s: float = 1.5         # how long a better posture must last to reset
 
 
 @dataclass(frozen=True)
@@ -186,12 +187,20 @@ class ShiftState:
 # ---------------------------------------------------------------- sensor pod
 @dataclass
 class SensorReading:
-    """ESP32 pod: SHT40 temp/RH, BH1750 lux, experimental IR flame, button."""
+    """ESP32 pod: temp/RH, light, experimental IR flame, Discomfort button.
+
+    manual_red is a supervisor's own call for a hazard no sensor sees (smoke, a
+    spill, a flame). It is an indication only and never replaces site procedures.
+    """
     temp_c: float = 25.0
     rh_pct: float = 50.0
     lux: float = 600.0
     ir_flame: bool = False
     discomfort: bool = False
+    manual_red: bool = False
+    # Digital LDR board: True = it says too dark, False = bright enough, None = this
+    # pod has no digital light input (lux is used instead).
+    too_dark: bool = None
 
 
 GREEN_LABEL = "Monitoring — NOT 'workplace is safe'"
@@ -210,6 +219,29 @@ class LedStatus:
     notify: list
 
 
+class HoldTimer:
+    """How long a risky posture has been held.
+
+    A brief dip (one bad frame, a moment out of view) does not reset it; the
+    posture has to stay better for `recovery_s`.
+    """
+
+    def __init__(self):
+        self.since = self.recovering_since = None
+
+    def update(self, now_s, active, recovery_s):
+        """Return seconds held, or None if the posture is not being held."""
+        if active:
+            self.since = now_s if self.since is None else self.since
+            self.recovering_since = None
+        elif self.since is not None:
+            if self.recovering_since is None:
+                self.recovering_since = now_s
+            if now_s - self.recovering_since >= recovery_s:
+                self.since = self.recovering_since = None
+        return None if self.since is None else now_s - self.since
+
+
 class LedTower:
     """Turns posture tier + sensor reading into GREEN / AMBER / RED.
 
@@ -218,28 +250,29 @@ class LedTower:
 
     def __init__(self, limits=None):
         self.limits = limits or SiteLimits()
-        self.high_since = None
-        self.very_since = None
+        self.high = HoldTimer()
+        self.very = HoldTimer()
 
     def update(self, now_s, tier, reading):
         """tier: 0..3 (Low..Very High) or None when no person is detected."""
         lim = self.limits
-        high = tier is not None and tier >= 2
-        very = tier is not None and tier >= 3
-        self.high_since = (self.high_since if self.high_since is not None else now_s) if high else None
-        self.very_since = (self.very_since if self.very_since is not None else now_s) if very else None
+        high_for = self.high.update(now_s, tier is not None and tier >= 2, lim.recovery_s)
+        very_for = self.very.update(now_s, tier is not None and tier >= 3, lim.recovery_s)
 
         red, amber = [], []
         if reading.ir_flame:
             red.append("IR flame input (experimental) — follow site fire procedure")
+        if reading.manual_red:
+            red.append("Supervisor raised RED manually — follow site emergency procedure")
         if reading.temp_c is not None and reading.temp_c >= lim.temp_critical_c:
             red.append(f"Critical heat {reading.temp_c:.1f} °C (limit {lim.temp_critical_c:g})")
-        if very and now_s - self.very_since >= lim.very_high_hold_s:
+        if very_for is not None and very_for >= lim.very_high_hold_s:
             red.append(f"Very high posture risk held ≥ {lim.very_high_hold_s:g} s")
 
-        if high and now_s - self.high_since >= lim.high_hold_s:
+        if high_for is not None and high_for >= lim.high_hold_s:
             amber.append(f"High posture risk held ≥ {lim.high_hold_s:g} s")
-        if reading.temp_c is None or reading.rh_pct is None or reading.lux is None:
+        if (reading.temp_c is None or reading.rh_pct is None
+                or (reading.lux is None and reading.too_dark is None)):
             amber.append("Sensor reading unavailable")
         if reading.temp_c is not None and lim.temp_amber_c <= reading.temp_c < lim.temp_critical_c:
             amber.append(f"Temperature {reading.temp_c:.1f} °C above site limit {lim.temp_amber_c:g}")
@@ -247,6 +280,8 @@ class LedTower:
             amber.append(f"Humidity {reading.rh_pct:.0f}% above site limit {lim.rh_max_pct:g}%")
         if reading.lux is not None and reading.lux < lim.lux_min:
             amber.append(f"Light {reading.lux:.0f} lux below site limit {lim.lux_min:g}")
+        if reading.too_dark:
+            amber.append("Light too dark (below the level set on the light sensor)")
         if reading.discomfort:
             amber.append("Worker reported discomfort")
 
