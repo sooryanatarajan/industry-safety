@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Runtime records: the safety log is local data, not source
+logs/audit_log.jsonl
+logs/audit_demo.jsonl
+
+# Local tool settings
+.claude/settings.local.json
