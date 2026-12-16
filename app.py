@@ -304,10 +304,15 @@ with st.sidebar.expander("Site limits (set by safety committee)"):
         high_hold_s=st.number_input("High posture hold (s)", value=d.high_hold_s, key=f"hh{key}"),
         very_high_hold_s=st.number_input("Very high posture hold (s)", value=d.very_high_hold_s, key=f"vh{key}"),
         recovery_s=st.number_input("Recovery before timer resets (s)", value=d.recovery_s, key=f"rc{key}"),
+        red_part_hold_s=st.number_input(
+            "Body part in red zone, hold (s)", value=d.red_part_hold_s, key=f"rp{key}",
+            help="A body part kept red this long turns the tower AMBER, even if the overall "
+                 "score is only Medium. Currently 10 s for quick testing; 30 s is the intended value."),
     )
 if locked:   # short holds so the demo moves along
     limits = replace(limits, high_hold_s=demo_mod.HOLD_HIGH_S,
-                     very_high_hold_s=demo_mod.HOLD_VERY_HIGH_S)
+                     very_high_hold_s=demo_mod.HOLD_VERY_HIGH_S,
+                     red_part_hold_s=float("inf"))     # the guided demo tells its own story
 monitor(key, station).tower.limits = limits
 
 
@@ -546,8 +551,9 @@ def live_panel():
         discomfort=any(k == key and st_ == station for k, st_, _ in ss.discomfort),
         manual_red=(key, station) in ss.manual_red)
     mon = monitor(key, station)
+    red_parts = [name for name, level in result["parts"].items() if level == 2] if result else []
     status = mon.update(now, result["tier"] if result else None, reading,
-                        se.WORKERS[worker])
+                        se.WORKERS[worker], red_parts)
 
     st.markdown(sensor_tiles_html(
         temp_now, rh_now, lux_now, too_dark, mon.tower.limits,

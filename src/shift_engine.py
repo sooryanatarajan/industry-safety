@@ -45,6 +45,10 @@ class SiteLimits:
     high_hold_s: float = 30.0
     very_high_hold_s: float = 10.0
     recovery_s: float = 1.5         # how long a better posture must last to reset
+    # A body part kept in the red zone this long turns the tower AMBER, even when the
+    # overall score is only Medium. TEMPORARY 10 s so it is quick to verify; the
+    # intended site value is 30 s. Change it in the dashboard (Site limits).
+    red_part_hold_s: float = 10.0
 
 
 @dataclass(frozen=True)
@@ -252,10 +256,21 @@ class LedTower:
         self.limits = limits or SiteLimits()
         self.high = HoldTimer()
         self.very = HoldTimer()
+        self.red_parts = {}                       # body part -> HoldTimer
 
-    def update(self, now_s, tier, reading):
-        """tier: 0..3 (Low..Very High) or None when no person is detected."""
+    def update(self, now_s, tier, reading, red_parts=()):
+        """tier: 0..3 (Low..Very High) or None when no person is detected.
+
+        red_parts: names of body parts currently in the red zone ("trunk", ...).
+        """
         lim = self.limits
+        part_alerts = []
+        for part in sorted(set(self.red_parts) | set(red_parts)):
+            timer = self.red_parts.setdefault(part, HoldTimer())
+            held = timer.update(now_s, part in red_parts, lim.recovery_s)
+            if held is not None and held >= lim.red_part_hold_s:
+                part_alerts.append(f"{part.capitalize()} held in the red zone "
+                                   f"≥ {lim.red_part_hold_s:g} s")
         high_for = self.high.update(now_s, tier is not None and tier >= 2, lim.recovery_s)
         very_for = self.very.update(now_s, tier is not None and tier >= 3, lim.recovery_s)
 
@@ -271,6 +286,7 @@ class LedTower:
 
         if high_for is not None and high_for >= lim.high_hold_s:
             amber.append(f"High posture risk held ≥ {lim.high_hold_s:g} s")
+        amber.extend(part_alerts)
         if (reading.temp_c is None or reading.rh_pct is None
                 or (reading.lux is None and reading.too_dark is None)):
             amber.append("Sensor reading unavailable")
@@ -339,8 +355,8 @@ class StationMonitor:
         self.last_state = "GREEN"
         self.last_reasons = []
 
-    def update(self, now_s, tier, reading, worker=""):
-        status = self.tower.update(now_s, tier, reading)
+    def update(self, now_s, tier, reading, worker="", red_parts=()):
+        status = self.tower.update(now_s, tier, reading, red_parts)
         if (status.state, status.reasons) != (self.last_state, self.last_reasons):
             changed_kind = status.state != self.last_state or (
                 {r.split()[0] for r in status.reasons} !=

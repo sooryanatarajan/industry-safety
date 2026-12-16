@@ -172,3 +172,65 @@ def test_csv_export_neutralises_spreadsheet_formulas(tmp_path):
     audit = se.AuditLog(tmp_path / "a.jsonl")
     audit.log("alert_response", details="=HYPERLINK(1)")
     assert "'=HYPERLINK(1)" in audit.to_csv()
+
+
+# ---------------------------------------------------------------- body part held in the red zone
+def run_parts(tower, seconds, red_parts, tier=1, start=0.0):
+    """Feed the tower once a second; return the last status."""
+    status = None
+    for i in range(seconds + 1):
+        status = tower.update(start + i, tier, se.SensorReading(), red_parts)
+    return status
+
+
+def test_a_red_body_part_turns_amber_even_when_the_overall_score_is_medium():
+    tower = se.LedTower(se.SiteLimits(red_part_hold_s=10))
+    assert run_parts(tower, 9, ["trunk"]).state == "GREEN"          # not long enough yet
+    status = tower.update(10, 1, se.SensorReading(), ["trunk"])
+    assert status.state == "AMBER"
+    assert status.reasons == ["Trunk held in the red zone ≥ 10 s"]
+    assert "supervisor_screen" in status.notify and "safety_officer" not in status.notify
+
+
+def test_default_hold_is_ten_seconds_for_now():
+    assert se.SiteLimits().red_part_hold_s == 10.0
+    assert all(uc.limits.red_part_hold_s == 10.0 for uc in se.USE_CASES.values())
+
+
+def test_a_brief_dip_keeps_the_timer_but_a_real_break_resets_it():
+    tower = se.LedTower(se.SiteLimits(red_part_hold_s=10, recovery_s=1.5))
+    run_parts(tower, 8, ["trunk"])                                  # t=0..8 red
+    tower.update(9, 1, se.SensorReading(), [])                      # one second out: forgiven
+    assert tower.update(10, 1, se.SensorReading(), ["trunk"]).state == "AMBER"
+    tower = se.LedTower(se.SiteLimits(red_part_hold_s=10, recovery_s=1.5))
+    run_parts(tower, 8, ["trunk"])
+    for t in (9, 10, 11):                                           # stands up for 3 s
+        tower.update(t, 1, se.SensorReading(), [])
+    assert tower.update(12, 1, se.SensorReading(), ["trunk"]).state == "GREEN"   # restarted
+
+
+def test_each_body_part_is_timed_separately_and_named():
+    tower = se.LedTower(se.SiteLimits(red_part_hold_s=5))
+    run_parts(tower, 5, ["trunk", "right arm"])
+    status = tower.update(6, 1, se.SensorReading(), ["trunk", "right arm"])
+    assert status.reasons == ["Right arm held in the red zone ≥ 5 s",
+                              "Trunk held in the red zone ≥ 5 s"]
+    for t in (7, 8, 9):                                             # arm comes down
+        status = tower.update(t, 1, se.SensorReading(), ["trunk"])
+    assert status.reasons == ["Trunk held in the red zone ≥ 5 s"]
+
+
+def test_no_red_parts_means_no_alert_and_the_old_signature_still_works():
+    tower = se.LedTower()
+    assert run_parts(tower, 60, []).state == "GREEN"
+    assert tower.update(61, 0, se.SensorReading()).state == "GREEN"
+
+
+def test_the_alert_is_logged_for_the_safety_committee(tmp_path):
+    audit = se.AuditLog(tmp_path / "a.jsonl")
+    mon = se.StationMonitor(se.USE_CASES["B"], "S1", audit, se.SiteLimits(red_part_hold_s=3))
+    for t in range(5):
+        mon.update(t, 1, se.SensorReading(), "W1", ["trunk"])
+    entries = audit.entries()
+    assert entries[-1]["event"] == "alert_AMBER"
+    assert "Trunk held in the red zone" in entries[-1]["details"]
