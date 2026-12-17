@@ -44,9 +44,9 @@ the sidebar sliders. Wiring and flashing steps are in `firmware/README.md`.
 - **What to fix** and the **risk timeline** update live beside the video.
 - **Body part in the red zone:** a part that stays red for the hold time turns the
   tower AMBER even if the overall score is only Medium (REBA rates a deep bend with
-  hanging arms and no load low). The hold is **10 s for now, for quick testing;
-  the intended site value is 30 s**. Change it under Site limits ("Body part in
-  red zone, hold") or the `red_part_hold_s` default in `src/shift_engine.py`.
+  hanging arms and no load low). The hold is **10 s by default**, short enough to
+  show in a live demo; a site sets its own value under Site limits ("Body part in
+  red zone, hold") or via `red_part_hold_s` in `src/shift_engine.py`.
   The guided demo switches this rule off so its story stays as scripted.
 - **Shift report** tab: station-by-station summary and where to start, as a
   page you can download and print to PDF. It names no workers.

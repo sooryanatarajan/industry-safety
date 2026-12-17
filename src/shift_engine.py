@@ -46,8 +46,8 @@ class SiteLimits:
     very_high_hold_s: float = 10.0
     recovery_s: float = 1.5         # how long a better posture must last to reset
     # A body part kept in the red zone this long turns the tower AMBER, even when the
-    # overall score is only Medium. TEMPORARY 10 s so it is quick to verify; the
-    # intended site value is 30 s. Change it in the dashboard (Site limits).
+    # overall score is only Medium. 10 s is short enough to see in a live demo; a real
+    # site would set its own value (the safety committee's call) under Site limits.
     red_part_hold_s: float = 10.0
 
 

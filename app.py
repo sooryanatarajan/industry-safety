@@ -307,7 +307,7 @@ with st.sidebar.expander("Site limits (set by safety committee)"):
         red_part_hold_s=st.number_input(
             "Body part in red zone, hold (s)", value=d.red_part_hold_s, key=f"rp{key}",
             help="A body part kept red this long turns the tower AMBER, even if the overall "
-                 "score is only Medium. Currently 10 s for quick testing; 30 s is the intended value."),
+                 "score is only Medium. Each site sets its own value."),
     )
 if locked:   # short holds so the demo moves along
     limits = replace(limits, high_hold_s=demo_mod.HOLD_HIGH_S,

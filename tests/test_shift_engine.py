@@ -192,7 +192,7 @@ def test_a_red_body_part_turns_amber_even_when_the_overall_score_is_medium():
     assert "supervisor_screen" in status.notify and "safety_officer" not in status.notify
 
 
-def test_default_hold_is_ten_seconds_for_now():
+def test_default_hold_is_ten_seconds():
     assert se.SiteLimits().red_part_hold_s == 10.0
     assert all(uc.limits.red_part_hold_s == 10.0 for uc in se.USE_CASES.values())
 
