@@ -9,3 +9,7 @@ logs/audit_demo.jsonl
 
 # Local tool settings
 .claude/settings.local.json
+
+/data
+CP3D
+cache
